@@ -1,0 +1,7 @@
+{
+  "window_t": 20,
+  "target_fps": 10.0,
+  "num_features": 91,
+  "fusion_w": 0.7,
+  "fusion_threshold": 0.55
+}
