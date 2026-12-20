@@ -171,33 +171,29 @@ def run_video_upload_flow() -> None:
     if not writer.isOpened():
         writer = cv2.VideoWriter(temp_out.name, cv2.VideoWriter_fourcc(*"mp4v"), video_fps, (width, height))
 
-    # Step 3: Create empty UI placeholders that update live as each frame is analyzed
-    status_box = st.empty()
-    col_video, col_chart = st.columns([3, 2])
-    video_box = col_video.empty()
-    metrics_box = col_chart.empty()
-    chart_box = col_chart.empty()
+    # Step 3: Show a simple progress bar while processing (no laggy frame-by-frame slideshow)
+    progress_text = st.empty()
     progress_bar = st.progress(0)
 
-    # Scale rolling buffers to the video's native FPS (2.0s motion buffer + 1.0s alert window)
-    two_sec_frames = max(WINDOW_LENGTH, round(2.0 * video_fps))
-    one_sec_frames = max(10, round(1.0 * video_fps))
-    needed_fall_frames = max(1, round((min_fall_frames / 10.0) * one_sec_frames))
+    # Buffers sized to the video's original FPS (2 seconds for pose motion, 1 second for fall window)
+    two_sec_len = max(WINDOW_LENGTH, round(2.0 * video_fps))
+    one_sec_len = max(10, round(1.0 * video_fps))
+    needed_hits = max(1, round((min_fall_frames / 10.0) * one_sec_len))
 
-    pose_history = deque(maxlen=two_sec_frames)
-    fall_window = deque(maxlen=one_sec_frames)
+    pose_history = deque(maxlen=two_sec_len)
+    fall_window = deque(maxlen=one_sec_len)
     score_log = []
-    ever_triggered_fall = False
+    fall_detected_in_video = False
 
-    # Step 4: Analyze EVERY single frame at native FPS (no skipped frames)
-    frame_index = 0
+    # Step 4: Process every frame and write it into the full-speed output video
+    frame_number = 0
     try:
         while True:
             ok, frame_bgr = cap.read()
             if not ok:
                 break
 
-            # 4a. Extract skeleton + pick 20 evenly-spaced frames over the last 2.0s for Model B
+            # 4a. Model B: extract skeleton and score the last 2 seconds of motion
             static_feat, person_boxes, skeleton_frame = extract_pose_step(
                 frame_bgr, models["pose_extractor"]
             )
@@ -205,84 +201,84 @@ def run_video_upload_flow() -> None:
 
             history_list = list(pose_history)
             if len(history_list) > WINDOW_LENGTH:
-                pick_idx = np.linspace(0, len(history_list) - 1, WINDOW_LENGTH, dtype=int)
-                sampled_20 = [history_list[i] for i in pick_idx]
+                indices = np.linspace(0, len(history_list) - 1, WINDOW_LENGTH, dtype=int)
+                twenty_frames = [history_list[i] for i in indices]
             else:
-                sampled_20 = history_list
-            p_b = predict_model_b(sampled_20, models)
+                twenty_frames = history_list
 
-            # 4b. Run Model A (RT-DETR) unless user chose Model B Only
+            p_b = predict_model_b(twenty_frames, models)
+
+            # 4b. Model A: run RT-DETR (skip if user selected Model B Only)
             if detection_mode == "Model B Only (Pose + 1D-CNN)":
-                p_a, boxes, a_saw_person = 0.0, [], False
+                p_a = 0.0
+                boxes = []
+                a_saw_person = False
             else:
                 p_a, boxes, a_saw_person = run_model_a(frame_bgr, person_boxes, models)
 
-            # 4c. Combine scores + check 1.0-second sliding window
+            # 4c. Late Fusion + 1-second fall confirmation window
             pose_valid = float(static_feat[55])
             p_final = combine_late_fusion(
                 p_a, p_b, pose_valid, a_saw_person, detection_mode, fusion_w
             )
 
-            is_frame_fall = 1 if (p_final >= decision_threshold) else 0
-            fall_window.append(is_frame_fall)
+            is_frame_fall = (p_final >= decision_threshold)
+            fall_window.append(1 if is_frame_fall else 0)
 
             window_hits = sum(fall_window)
-            is_confirmed_fall = (window_hits >= needed_fall_frames)
+            is_confirmed_fall = (window_hits >= needed_hits)
             if is_confirmed_fall:
-                ever_triggered_fall = True
+                fall_detected_in_video = True
 
+            # If Model A drew no box, draw Model B's person box instead
             if len(boxes) == 0 and len(person_boxes) > 0:
-                boxes = [{
-                    "coords": [int(v) for v in person_boxes[0]],
-                    "label": f"B: {'fall' if is_frame_fall else 'nofall'} ({p_b:.2f})",
-                    "color": (0, 0, 255) if is_frame_fall else (0, 200, 0),
-                }]
+                box_color = (0, 0, 255) if is_frame_fall else (0, 200, 0)
+                box_label = f"B: {'fall' if is_frame_fall else 'nofall'} ({p_b:.2f})"
+                boxes = [{"coords": [int(v) for v in person_boxes[0]], "label": box_label, "color": box_color}]
 
-            # 4d. Draw output frame, write to full-FPS output video, and update UI
-            state_label = "FALL!" if is_confirmed_fall else "NO FALL"
-            banner_text = (
-                f"A:{p_a:.2f} | B:{p_b:.2f} | Final:{p_final:.2f} | "
-                f"{state_label} ({window_hits}/{one_sec_frames})"
-            )
+            # 4d. Draw banner + boxes and write frame to the full-speed output .mp4
+            status_word = "FALL!" if is_confirmed_fall else "NO FALL"
+            banner_text = f"A:{p_a:.2f} | B:{p_b:.2f} | Final:{p_final:.2f} | {status_word} ({window_hits}/{one_sec_len})"
             output_rgb = draw_overlays(skeleton_frame, boxes, banner_text, is_confirmed_fall)
             writer.write(cv2.cvtColor(output_rgb, cv2.COLOR_RGB2BGR))
 
-            video_box.image(output_rgb, use_container_width=True)
+            score_log.append({
+                "Model A (RT-DETR)": p_a,
+                "Model B (Pose 1D-CNN)": p_b,
+                "Final Score": p_final,
+            })
 
-            if is_confirmed_fall:
-                status_box.error(f"CURRENT STATUS: FALL DETECTED ({window_hits}/{one_sec_frames} frames)")
-            else:
-                status_box.success(f"CURRENT STATUS: NO FALL ({window_hits}/{one_sec_frames} frames)")
-
-            score_log.append({"Model A (RT-DETR)": p_a, "Model B (Pose 1D-CNN)": p_b, "Final Score": p_final})
-            metrics_box.markdown(
-                f"**Frame {frame_index + 1}/{total_frames}** — "
-                f"Model A: `{p_a:.2f}` | Model B: `{p_b:.2f}` | **Final: `{p_final:.2f}`**"
-            )
-            chart_box.line_chart(pd.DataFrame(score_log), height=240)
-
-            progress_bar.progress(min(1.0, (frame_index + 1) / max(total_frames, 1)))
-            frame_index += 1
+            frame_number += 1
+            progress_text.text(f"Analyzing video: Frame {frame_number} / {total_frames}")
+            progress_bar.progress(min(1.0, frame_number / max(total_frames, 1)))
     finally:
         cap.release()
         writer.release()
 
-    # Step 5: Final clip summary + full normal-FPS video playback & download!
-    if ever_triggered_fall:
+    progress_text.empty()
+
+    # Step 5: Display the FULL normal-speed output video + summary + chart
+    if fall_detected_in_video:
         st.error("Clip Summary: A FALL event was detected in this video.")
     else:
         st.success("Clip Summary: No fall event detected in this video.")
 
-    st.markdown("#### Full-Speed Output Video (Original FPS)")
     with open(temp_out.name, "rb") as vf:
         video_bytes = vf.read()
-    st.video(video_bytes)
-    st.download_button(
-        label="Download Annotated Video (.mp4)",
-        data=video_bytes,
-        file_name="fall_detection_output.mp4",
-        mime="video/mp4",
-    )
+
+    col_video, col_chart = st.columns([3, 2])
+    with col_video:
+        st.markdown("#### Full Detected Video (Normal Speed)")
+        st.video(video_bytes)
+        st.download_button(
+            label="Download Annotated Video (.mp4)",
+            data=video_bytes,
+            file_name="fall_detection_output.mp4",
+            mime="video/mp4",
+        )
+    with col_chart:
+        st.markdown("#### Fall Probability Over Time")
+        st.line_chart(pd.DataFrame(score_log), height=320)
 
 
 # ==============================================================================
