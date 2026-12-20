@@ -33,6 +33,13 @@ POSE_WEIGHTS_PATH = PROJECT_DIR / "Models" / "yolov8n-pose.pt"
 WINDOW_LENGTH = 20     # 20 frames at 10 FPS = 2.0 seconds of motion
 NUM_FEATURES = 91      # 56 static pose numbers + 35 motion speed numbers
 
+# Pairs of COCO joint indices to connect when drawing a live human skeleton
+SKELETON_CONNECTIONS = [
+    (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),         # shoulders & arms
+    (5, 11), (6, 12), (11, 12),                      # torso
+    (11, 13), (13, 15), (12, 14), (14, 16),          # legs
+]
+
 
 # ==============================================================================
 # 2. MODEL B ARCHITECTURE (Must match what we trained in Colab)
@@ -131,16 +138,19 @@ def calculate_overlap_with_person(fall_box: list, person_boxes: list) -> float:
 # ==============================================================================
 # 4. SKELETON FEATURE EXTRACTION (For Model B)
 # ==============================================================================
-def extract_pose_step(frame_bgr: np.ndarray, pose_extractor) -> tuple[np.ndarray, list, np.ndarray]:
+def extract_pose_step(
+    frame_bgr: np.ndarray,
+    pose_extractor,
+    draw_plot: bool = True,
+) -> tuple:
     """
-    Runs YOLOv8n-pose on 1 frame and returns:
-      - static_features (56 numbers describing normalized skeleton posture)
-      - person_boxes    (list of [x1, y1, x2, y2] human boxes)
-      - skeleton_frame  (frame with skeleton lines drawn on it)
+    Runs YOLOv8n-pose on 1 frame.
+    When draw_plot=True  (Image & Video tabs) -> returns (static_features, person_boxes, skeleton_frame)
+    When draw_plot=False (Live Webcam worker) -> returns (static_features, person_boxes, keypoints)
     """
     image_height = float(frame_bgr.shape[0])
     pose_result = pose_extractor.predict(source=frame_bgr, conf=0.25, verbose=False)[0]
-    skeleton_frame = pose_result.plot(boxes=False)
+    skeleton_frame = pose_result.plot(boxes=False) if draw_plot else frame_bgr
 
     static_features = np.zeros(56, dtype=np.float32)
 
@@ -151,7 +161,9 @@ def extract_pose_step(frame_bgr: np.ndarray, pose_extractor) -> tuple[np.ndarray
         and pose_result.keypoints.data.shape[1] == 17
     )
     if not has_person:
-        return static_features, [], skeleton_frame
+        if draw_plot:
+            return static_features, [], skeleton_frame
+        return static_features, [], None
 
     person_boxes = [box.cpu().numpy().tolist() for box in pose_result.boxes.xyxy]
 
@@ -197,7 +209,30 @@ def extract_pose_step(frame_bgr: np.ndarray, pose_extractor) -> tuple[np.ndarray
     static_features[34:51] = conf
     static_features[51:56] = [aspect_ratio, torso_vertical, hip_y_norm, box_h_norm, pose_valid]
 
-    return static_features, person_boxes, skeleton_frame
+    if draw_plot:
+        return static_features, person_boxes, skeleton_frame
+    return static_features, person_boxes, keypoints
+
+
+def draw_live_skeleton(frame_bgr: np.ndarray, keypoints: np.ndarray | None) -> np.ndarray:
+    """Fast OpenCV skeleton drawing directly onto the newest live webcam frame (~0.5 ms)."""
+    canvas = frame_bgr.copy()
+    if keypoints is None:
+        return canvas
+
+    # Draw bone lines
+    for i, j in SKELETON_CONNECTIONS:
+        if keypoints[i, 2] > 0.25 and keypoints[j, 2] > 0.25:
+            pt1 = (int(keypoints[i, 0]), int(keypoints[i, 1]))
+            pt2 = (int(keypoints[j, 0]), int(keypoints[j, 1]))
+            cv2.line(canvas, pt1, pt2, (255, 200, 0), 2)
+
+    # Draw joint dots
+    for x, y, conf in keypoints:
+        if conf > 0.25:
+            cv2.circle(canvas, (int(x), int(y)), 4, (0, 255, 255), -1)
+
+    return canvas
 
 
 def predict_model_b(pose_history: list, models: dict) -> float:

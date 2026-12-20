@@ -24,6 +24,7 @@ from detector import (
     WINDOW_LENGTH,
     combine_late_fusion,
     detect_single_image,
+    draw_live_skeleton,
     draw_overlays,
     extract_pose_step,
     load_models,
@@ -282,10 +283,10 @@ def run_video_upload_flow() -> None:
 
 
 # ==============================================================================
-# FLOW 3: LIVE WEBCAM INPUT -> REAL-TIME DETECTION -> LIVE OUTPUT
+# FLOW 3: LIVE WEBCAM INPUT -> SMOOTH 30-FPS DISPLAY + BACKGROUND AI WORKERS
 # ==============================================================================
 def run_live_webcam_flow() -> None:
-    st.subheader("3. Live Webcam Fall Detection")
+    st.subheader("3. Live Webcam Fall Detection (Smooth Real-Time)")
     st.write(
         "Tip: Tilt your camera slightly down and step back ~2–3 meters so your **full body and floor** are visible."
     )
@@ -299,35 +300,111 @@ def run_live_webcam_flow() -> None:
         st.info("Turn ON **Start Live Webcam** above to begin real-time detection.")
         return
 
-    # Step 2: Open physical webcam
-    cap = cv2.VideoCapture(int(camera_index))
+    # Step 2: Open webcam at lightweight 640x480 @ 30 FPS (CAP_DSHOW avoids Windows camera buffer lag)
+    cap = cv2.VideoCapture(int(camera_index), cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(int(camera_index))
     if not cap.isOpened():
         st.error(f"Could not open webcam index {camera_index}. Try switching Camera Device to 1.")
         return
 
-    # UI placeholders for live webcam video, status banner, and live probability chart
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap.set(cv2.CAP_PROP_FPS, 30)
+
+    # UI placeholders
     status_box = st.empty()
     col_video, col_chart = st.columns([3, 2])
     video_box = col_video.empty()
     metrics_box = col_chart.empty()
     chart_box = col_chart.empty()
 
-    # Step 3: Shared variables so slow CPU Model A runs in the background without freezing the webcam!
+    # Step 3: Shared state between the fast 30-FPS camera loop and the 2 background AI workers
     shared = {
         "running": True,
         "latest_frame": None,
+        "keypoints": None,
         "person_boxes": [],
+        "boxes_to_draw": [],
         "p_a": 0.0,
-        "boxes_a": [],
+        "p_b": 0.0,
+        "p_final": 0.0,
         "a_saw_person": False,
+        "window_hits": 0,
+        "is_fall": False,
     }
     lock = threading.Lock()
+    pose_history = deque(maxlen=WINDOW_LENGTH)
+    fall_window = deque(maxlen=10)
+    score_history = deque(maxlen=50)
 
-    def background_model_a_worker() -> None:
-        """Runs RT-DETR (Model A) continuously on the newest camera frame."""
+    # Background Worker A: Runs fast Pose + Model B at 10 FPS (never blocks camera video!)
+    def background_pose_and_model_b() -> None:
+        while shared["running"]:
+            t_start = time.perf_counter()
+
+            with lock:
+                frame_copy = None if shared["latest_frame"] is None else shared["latest_frame"].copy()
+
+            if frame_copy is None:
+                time.sleep(0.02)
+                continue
+
+            static_feat, person_boxes, keypoints = extract_pose_step(
+                frame_copy, models["pose_extractor"], draw_plot=False
+            )
+            pose_history.append(static_feat)
+            p_b_val = predict_model_b(list(pose_history), models)
+
+            with lock:
+                shared["keypoints"] = keypoints
+                shared["person_boxes"] = person_boxes
+                shared["p_b"] = p_b_val
+
+                if detection_mode == "Model B Only (Pose + 1D-CNN)":
+                    p_a_val, a_saw = 0.0, False
+                    boxes_draw = []
+                else:
+                    p_a_val = shared["p_a"]
+                    a_saw = shared["a_saw_person"]
+                    boxes_draw = list(shared["boxes_to_draw"])
+
+                pose_valid = float(static_feat[55])
+                p_fin = combine_late_fusion(
+                    p_a_val, p_b_val, pose_valid, a_saw, detection_mode, fusion_w
+                )
+
+                is_frame_fall = (p_fin >= decision_threshold)
+                fall_window.append(1 if is_frame_fall else 0)
+                hits = sum(fall_window)
+                confirmed = (hits >= min_fall_frames)
+
+                if len(boxes_draw) == 0 and len(person_boxes) > 0:
+                    box_col = (0, 0, 255) if is_frame_fall else (0, 200, 0)
+                    box_lbl = f"B: {'fall' if is_frame_fall else 'nofall'} ({p_b_val:.2f})"
+                    boxes_draw = [{"coords": [int(v) for v in person_boxes[0]], "label": box_lbl, "color": box_col}]
+
+                shared["p_final"] = p_fin
+                shared["window_hits"] = hits
+                shared["is_fall"] = confirmed
+                shared["boxes_to_draw"] = boxes_draw
+
+                score_history.append({
+                    "Model A (RT-DETR)": p_a_val,
+                    "Model B (Pose 1D-CNN)": p_b_val,
+                    "Final Score": p_fin,
+                })
+
+            # Pace at ~10 FPS (0.10s per step) so Model B velocity scale stays exact
+            elapsed = time.perf_counter() - t_start
+            if elapsed < 0.10:
+                time.sleep(0.10 - elapsed)
+
+    # Background Worker B: Runs heavy Model A (RT-DETR) with a short rest so CPU stays smooth
+    def background_model_a() -> None:
         while shared["running"]:
             if detection_mode == "Model B Only (Pose + 1D-CNN)":
-                time.sleep(0.1)
+                time.sleep(0.15)
                 continue
 
             with lock:
@@ -341,18 +418,17 @@ def run_live_webcam_flow() -> None:
             p_a_val, boxes_val, saw_val = run_model_a(frame_copy, p_boxes_copy, models)
             with lock:
                 shared["p_a"] = p_a_val
-                shared["boxes_a"] = boxes_val
+                shared["boxes_to_draw"] = boxes_val
                 shared["a_saw_person"] = saw_val
 
-    worker = threading.Thread(target=background_model_a_worker, daemon=True)
-    worker.start()
+            # Brief 0.15s breather so Model A doesn't hog 100% of CPU cores
+            time.sleep(0.15)
 
-    # Step 4: Main 10 FPS loop (reads camera -> runs fast Pose + Model B -> fuses with latest Model A)
-    pose_history = deque(maxlen=WINDOW_LENGTH)
-    fall_window = deque(maxlen=10)
-    score_history = deque(maxlen=60)  # show last ~6 seconds on the live chart
-    last_pose_time = 0.0
+    threading.Thread(target=background_pose_and_model_b, daemon=True).start()
+    threading.Thread(target=background_model_a, daemon=True).start()
 
+    # Step 4: Fast 30-FPS camera display loop (0 ms AI waiting!)
+    last_chart_refresh = 0.0
     try:
         while True:
             ok, frame_bgr = cap.read()
@@ -360,73 +436,38 @@ def run_live_webcam_flow() -> None:
                 st.warning("Webcam stream ended.")
                 break
 
+            with lock:
+                shared["latest_frame"] = frame_bgr
+                keypoints = shared["keypoints"]
+                boxes_draw = list(shared["boxes_to_draw"])
+                p_a = shared["p_a"]
+                p_b = shared["p_b"]
+                p_final = shared["p_final"]
+                hits = shared["window_hits"]
+                is_fall = shared["is_fall"]
+
+            # Draw latest skeleton & boxes directly onto the brand-new camera frame (~1 ms)
+            live_canvas = draw_live_skeleton(frame_bgr, keypoints)
+            state_word = "FALL!" if is_fall else "NO FALL"
+            banner = f"A:{p_a:.2f} | B:{p_b:.2f} | Final:{p_final:.2f} | {state_word} ({hits}/10)"
+            output_rgb = draw_overlays(live_canvas, boxes_draw, banner, is_fall)
+
+            video_box.image(output_rgb, use_container_width=True)
+
+            # Refresh the chart & status cards only once every 0.8s so the browser never stutters!
             now = time.perf_counter()
-
-            # Sample skeleton motion every 0.10s (10 FPS) to match Model B's training speed!
-            if (now - last_pose_time) >= 0.10:
-                last_pose_time = now
-
-                # 4a. Fast skeleton extraction + Model B (2.0-second motion 1D-CNN)
-                static_feat, person_boxes, skeleton_frame = extract_pose_step(
-                    frame_bgr, models["pose_extractor"]
-                )
-                pose_history.append(static_feat)
-                p_b = predict_model_b(list(pose_history), models)
-
-                # 4b. Share newest frame with Model A worker & read latest Model A output
-                with lock:
-                    shared["latest_frame"] = frame_bgr
-                    shared["person_boxes"] = person_boxes
-                    p_a = shared["p_a"]
-                    boxes_a = list(shared["boxes_a"])
-                    a_saw_person = shared["a_saw_person"]
-
-                if detection_mode == "Model B Only (Pose + 1D-CNN)":
-                    p_a, boxes_a, a_saw_person = 0.0, [], False
-
-                # 4c. Late Fusion + 8-of-10 sliding window
-                pose_valid = float(static_feat[55])
-                p_final = combine_late_fusion(
-                    p_a, p_b, pose_valid, a_saw_person, detection_mode, fusion_w
-                )
-
-                is_frame_fall = 1 if (p_final >= decision_threshold) else 0
-                fall_window.append(is_frame_fall)
-                window_hits = sum(fall_window)
-                is_fall = (window_hits >= min_fall_frames)
-
-                if len(boxes_a) == 0 and len(person_boxes) > 0:
-                    boxes_a = [{
-                        "coords": [int(v) for v in person_boxes[0]],
-                        "label": f"B: {'fall' if is_frame_fall else 'nofall'} ({p_b:.2f})",
-                        "color": (0, 0, 255) if is_frame_fall else (0, 200, 0),
-                    }]
-
-                # 4d. Draw live frame and update Streamlit display
-                state_label = "FALL!" if is_fall else "NO FALL"
-                banner_text = (
-                    f"A:{p_a:.2f} | B:{p_b:.2f} | Final:{p_final:.2f} | "
-                    f"{state_label} ({window_hits}/10)"
-                )
-                output_rgb = draw_overlays(skeleton_frame, boxes_a, banner_text, is_fall)
-                video_box.image(output_rgb, use_container_width=True)
-
+            if (now - last_chart_refresh) >= 0.80:
+                last_chart_refresh = now
                 if is_fall:
-                    status_box.error(f"LIVE STATUS: FALL DETECTED ({window_hits}/10 frames)")
+                    status_box.error(f"LIVE STATUS: FALL DETECTED ({hits}/10 frames)")
                 else:
-                    status_box.success(f"LIVE STATUS: NO FALL ({window_hits}/10 frames)")
+                    status_box.success(f"LIVE STATUS: NO FALL ({hits}/10 frames)")
 
-                score_history.append({
-                    "Model A (RT-DETR)": p_a,
-                    "Model B (Pose 1D-CNN)": p_b,
-                    "Final Score": p_final,
-                })
                 metrics_box.markdown(
                     f"**Live Scores** — Model A: `{p_a:.2f}` | Model B: `{p_b:.2f}` | **Final: `{p_final:.2f}`**"
                 )
-                chart_box.line_chart(pd.DataFrame(list(score_history)), height=240)
-            else:
-                time.sleep(0.01)
+                if len(score_history) > 1:
+                    chart_box.line_chart(pd.DataFrame(list(score_history)), height=240)
     finally:
         shared["running"] = False
         cap.release()
